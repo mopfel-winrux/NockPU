@@ -11,49 +11,79 @@ def cue_noun(data):
 
 
 memory = [0]
-bitmask = (1 << 28) -1
-def inorder_traversal(noun):
-    if(isinstance(noun,int)):
-        print("error")
-        return
+bitmask = (1 << 28) - 1
+NIL = bitmask
+EXECUTE_BIT = 1 << 63
+HED_TAG_BIT = 1 << 57
+TEL_TAG_BIT = 1 << 56
+LARGE_ATOM_BIT = 1 << 60
 
-    if(len(memory) == 1):
-        memory.append(1<<63) # mark first cell as execute
+def emit_large_atom(value):
+    limbs = []
+    while value > 0:
+        limbs.append(value & bitmask)
+        value >>= 28
+    if not limbs:
+        limbs = [0]
+
+    header_addr = len(memory)
+    memory.append(0)
+
+    limb_addrs = []
+    for _ in limbs:
+        limb_addrs.append(len(memory))
+        memory.append(0)
+
+    for i, limb in enumerate(limbs):
+        is_last = i == (len(limbs) - 1)
+        tel_tag = TEL_TAG_BIT if is_last else 0
+        tel_val = NIL if is_last else limb_addrs[i + 1]
+        memory[limb_addrs[i]] = (
+            HED_TAG_BIT
+            | tel_tag
+            | ((limb & bitmask) << 28)
+            | (tel_val & bitmask)
+        )
+
+    memory[header_addr] = (
+        LARGE_ATOM_BIT
+        | TEL_TAG_BIT
+        | ((limb_addrs[0] & bitmask) << 28)
+        | (len(limbs) & bitmask)
+    )
+    return header_addr
+
+def emit_noun(noun):
+    if isinstance(noun, Cell):
+        return 0, emit_cell(noun)
+    if isinstance(noun, int):
+        if noun <= bitmask:
+            return 1, noun & bitmask
+        return 0, emit_large_atom(noun)
+    raise TypeError("unsupported noun type")
+
+def emit_cell(noun):
+    cell_loc = len(memory)
+    if len(memory) == 1:
+        memory.append(EXECUTE_BIT)
     else:
         memory.append(0)
-    
-    #print(noun.pretty(True))
-    #print("s\t\t"+' '.join(map(hex, memory)))
-    if(isinstance(noun.head, Cell) and isinstance(noun.tail, Cell)):
-        #print("\th: " +noun.head.pretty(False))
-        #print("\tt: "+noun.tail.pretty(False))
-        memory[-1] = memory[-1] | len(memory) << 28
-        cell_loc = len(memory)-1
-        inorder_traversal(noun.head)
-        memory[cell_loc] = memory[cell_loc] | len(memory)
-        inorder_traversal(noun.tail)
-    elif(isinstance(noun.head, Cell) and isinstance(noun.tail, int)):
-        #print("\th: "+ noun.head.pretty(False))
-        #print("\tt: "+ str(noun.tail))
-        memory[-1] = memory[-1] | (1<<56) | len(memory) << 28
-        cell_loc = len(memory)-1
-        inorder_traversal(noun.head)
-        #print(cell_loc)
-        #print(hex(memory[cell_loc]))
-        memory[cell_loc] = memory[cell_loc] | (noun.tail & bitmask)
-        #print(hex(memory[cell_loc]))
-        #print("wtf")
-    elif(isinstance(noun.head, int) and isinstance(noun.tail, Cell)):
-        #print("\th: "+  str(noun.head))
-        #print("\tt: "+noun.tail.pretty(False))
-        memory[-1] = memory[-1] | (1<<57) | (noun.head & bitmask) << 28 | len(memory)
-        inorder_traversal(noun.tail)
-    elif(isinstance(noun.head, int) and isinstance(noun.tail, int)):
-        #print("\th: "+  str(noun.head))
-        #print("\tt: "+ str(noun.tail))
-        memory[-1] = memory[-1] | (1<<57) | (1<<56) | (noun.head & bitmask) << 28 | (noun.tail & bitmask)
 
-    #print("f\t\t"+' '.join(map(hex, memory)))
+    hed_tag, hed_val = emit_noun(noun.head)
+    tel_tag, tel_val = emit_noun(noun.tail)
+    memory[cell_loc] |= (
+        (hed_tag << 57)
+        | (tel_tag << 56)
+        | ((hed_val & bitmask) << 28)
+        | (tel_val & bitmask)
+    )
+    return cell_loc
+
+def inorder_traversal(noun):
+    if isinstance(noun, int):
+        print("error")
+        return
+    emit_cell(noun)
 
 number = "59.500.485.596.334.891.570.437"
 

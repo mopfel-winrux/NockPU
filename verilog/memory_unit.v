@@ -10,7 +10,10 @@
 
 `include "memory_unit.vh"
 
-module memory_unit(
+module memory_unit #(
+  parameter integer USE_SDRAM = 0,
+  parameter integer SDRAM_LATENCY = 4
+)(
   input power,
   input clk,
   input rst,
@@ -21,6 +24,7 @@ module memory_unit(
   input [`memory_data_width - 1:0] write_data,
   input gc_ready,
   output reg [`memory_addr_width - 1:0] free_addr,
+  output wire [`memory_addr_width - 1:0] free_ptr,
   output reg [`memory_data_width - 1:0] read_data1,
   output reg [`memory_data_width - 1:0] read_data2,
   output reg gc,
@@ -29,6 +33,9 @@ module memory_unit(
   output wire [`memory_data_width - 1:0] mem_data_out2
 );
   reg [7:0] debug_sig;
+`ifdef TRACE_GC
+  reg gc_prev;
+`endif
   // Signal wires for this module
   reg is_ready_reg;
   assign is_ready = !execute && is_ready_reg;
@@ -38,6 +45,18 @@ module memory_unit(
   reg [`memory_addr_width - 1:0] mem_addr2;
   reg mem_write;
   reg [`memory_data_width - 1:0] mem_data_in;
+  reg mem_req;
+  wire ram_ready;
+  wire ram_ready_bram;
+  wire ram_ready_sdram;
+  wire ram_req_bram;
+  wire ram_req_sdram;
+  wire mem_write_bram;
+  wire mem_write_sdram;
+  wire [`memory_data_width - 1:0] mem_data_out1_bram;
+  wire [`memory_data_width - 1:0] mem_data_out2_bram;
+  wire [`memory_data_width - 1:0] mem_data_out1_sdram;
+  wire [`memory_data_width - 1:0] mem_data_out2_sdram;
 
   //Garbage Collection Registers
   reg [`memory_addr_width - 1:0] old_root;
@@ -51,7 +70,8 @@ module memory_unit(
   reg [`memory_data_width - 1:0] gc_d;
   reg [`memory_data_width - 1:0] gc_tmp;
   
-  localparam [`memory_addr_width:0] memory_mask = (1<<`memory_addr_width-1)+1; 
+  localparam [`memory_addr_width - 1:0] memory_mask =
+    {1'b1, {(`memory_addr_width - 1){1'b0}}}; 
 
   reg [`memory_addr_width - 1:0] max_memory;
   reg [`memory_addr_width - 1:0] need_mem;
@@ -59,6 +79,9 @@ module memory_unit(
 
   // Internal regs and wires
   reg [`memory_addr_width - 1:0] free_mem;
+  wire [`memory_addr_width - 1:0] free_mem_next;
+  assign free_mem_next = free_mem + write_data[`memory_addr_width - 1:0];
+  assign free_ptr = free_mem;
 
   reg [3:0] state;
   reg [3:0] next_state;
@@ -97,13 +120,35 @@ module memory_unit(
             GC_DONE                   = 4'hE,
             GC_WAIT                   = 4'hF;
 
+  assign ram_req_bram = mem_req && !USE_SDRAM;
+  assign ram_req_sdram = mem_req && USE_SDRAM;
+  assign mem_write_bram = mem_write && !USE_SDRAM;
+  assign mem_write_sdram = mem_write && USE_SDRAM;
+  assign ram_ready = USE_SDRAM ? ram_ready_sdram : ram_ready_bram;
+  assign mem_data_out1 = USE_SDRAM ? mem_data_out1_sdram : mem_data_out1_bram;
+  assign mem_data_out2 = USE_SDRAM ? mem_data_out2_sdram : mem_data_out2_bram;
+
   ram ram(.address1 (mem_addr1),
           .address2 (mem_addr2),
           .clock (clk),
           .data (mem_data_in),
-          .wren (mem_write),
-          .q1 (mem_data_out1),
-          .q2 (mem_data_out2));
+          .wren (mem_write_bram),
+          .req (ram_req_bram),
+          .ready (ram_ready_bram),
+          .q1 (mem_data_out1_bram),
+          .q2 (mem_data_out2_bram));
+
+  ram_sdram #(
+          .LATENCY (SDRAM_LATENCY)
+  ) ram_sdram(.address1 (mem_addr1),
+          .address2 (mem_addr2),
+          .clock (clk),
+          .data (mem_data_in),
+          .wren (mem_write_sdram),
+          .req (ram_req_sdram),
+          .ready (ram_ready_sdram),
+          .q1 (mem_data_out1_sdram),
+          .q2 (mem_data_out2_sdram));
 
   always@(posedge clk or negedge rst) begin
   if(!rst) begin
@@ -114,12 +159,20 @@ module memory_unit(
     mem_addr1 <= 0;
     mem_addr2 <= 0;
     mem_data_in <= 0;
+    mem_write <= 0;
+    mem_req <= 0;
 
     is_ready_reg <= 0;
-    max_memory <= 1022;//1020;
+    max_memory <= memory_mask - 2'd2;
     old_root <= 1;
     new_root <= memory_mask;
-    need_mem <= (free_addr - old_root);
+    free_addr <= 0;
+    read_data1 <= 0;
+    read_data2 <= 0;
+    need_mem <= 0;
+`ifdef TRACE_GC
+    gc_prev <= 1'b0;
+`endif
   end
   else if (gc_ready && gc && (state != STATE_DUMP2 && state != STATE_DUMP && state != STATE_GC) ) begin
     state <= STATE_GC;
@@ -128,22 +181,37 @@ module memory_unit(
     gc_n <= free_mem;
     gc_k <= old_root;
     mem_addr1 <= old_root;
+    mem_req <= 1'b0;
+    mem_write <= 1'b0;
   end
   else if (power) begin
+    mem_req <= 1'b0;
+    mem_write <= 1'b0;
+`ifdef TRACE_GC
+    if (gc && !gc_prev) begin
+      $display("gc asserted free_mem %0d old_root %0d new_root %0d", free_mem, old_root, new_root);
+    end
+    gc_prev <= gc;
+`endif
     case (state)
     // Initialize the free memory register
     STATE_INIT_SETUP: begin
       state <= STATE_INIT_WAIT_0;
       mem_addr1 <= 0;
       mem_addr2 <= 0;
+      mem_req <= 1'b1;
     end
     STATE_INIT_WAIT_0: begin
-      state <= STATE_INIT_STORE_FREE_MEM;
+      if (ram_ready) begin
+        state <= STATE_INIT_STORE_FREE_MEM;
+      end else begin
+        state <= STATE_INIT_WAIT_0;
+      end
     end
     // Record the start of the free memory store
     STATE_INIT_STORE_FREE_MEM: begin
       state <= STATE_INIT_CLEAR_NIL;
-      free_mem <= mem_data_out1[9:0];
+      free_mem <= mem_data_out1[`memory_addr_width - 1:0];
     end
     // Clear the nil pointer
     STATE_INIT_CLEAR_NIL: begin
@@ -168,6 +236,7 @@ module memory_unit(
         `GET_CONTENTS: begin
           mem_addr1 <= address1;
           mem_addr2 <= address2;
+          mem_req <= 1'b1;
           state <= STATE_READ_WAIT_0;
         end
 
@@ -175,15 +244,26 @@ module memory_unit(
           mem_addr1 <= address1;
           mem_data_in <= write_data;
           mem_write<=1;
+          mem_req <= 1'b1;
           state <= STATE_WRITE_WAIT_0;
         end
 
         `GET_FREE: begin
+`ifdef TRACE_FREE
+          $display("mmu get_free req write_data %0d free_mem %0d old_root %0d max_memory %0d",
+                   write_data,
+                   free_mem,
+                   old_root,
+                   max_memory);
+`endif
           need_mem <= (free_mem - old_root) + write_data;
           if((free_mem-old_root) + write_data <= max_memory) begin // if you have enough free memory
             free_addr <= free_mem;
-            free_mem <= free_mem + write_data;
+            free_mem <= free_mem_next;
             state <= STATE_FREE_WAIT;
+`ifdef TRACE_FREE
+            $display("mmu get_free ok free_addr %0d new_free_mem %0d", free_mem, free_mem + write_data);
+`endif
           end
           else begin
             state <= STATE_GC;
@@ -199,7 +279,14 @@ module memory_unit(
 
     // Various wait states used when reading from memory
     STATE_READ_WAIT_0: begin
-      state <= STATE_READ_FINISH;
+      if (ram_ready) begin
+        state <= STATE_WAIT;
+        is_ready_reg <= 1;
+        read_data1 <= mem_data_out1;
+        read_data2 <= mem_data_out2;
+      end else begin
+        state <= STATE_READ_WAIT_0;
+      end
     end
 
     STATE_READ_FINISH: begin
@@ -211,8 +298,12 @@ module memory_unit(
     
     // Various wait states used when writing to memory
     STATE_WRITE_WAIT_0: begin
-      state <= STATE_WRITE_FINISH;
-      mem_write<=0;
+      if (ram_ready) begin
+        state <= STATE_WAIT;
+        is_ready_reg <= 1;
+      end else begin
+        state <= STATE_WRITE_WAIT_0;
+      end
     end
 
     STATE_WRITE_FINISH: begin
@@ -230,14 +321,10 @@ module memory_unit(
       if (gc_k < gc_n) begin
         mem_addr1 <= gc_k;
         gc_k <= gc_k +1;
-        $display("0x%0h 0x%8h", gc_k-1, mem_data_out1);
         state <= STATE_DUMP2;
       end else begin 
         read_data1 <= gc_h; // replace with new root
         state <= next_state;
-        $display("0x%0h 0x%8h", gc_k-1, mem_data_out1);
-        $display("fin");
-        $stop;
       end
     end
     
@@ -263,6 +350,7 @@ module memory_unit(
         GC_A1: begin
           //  [Initialize.] x+--h, h*-n, and k*--NIL.
           mem_addr1 <= gc_x;
+          mem_req <= 1'b1;
           gc_state <= GC_WAIT;
           gc_next_state <= GC_A2;
         end
@@ -283,6 +371,7 @@ module memory_unit(
                   gc_n,
                   gc_a[`tel_start:`tel_end]};
           mem_write<=1;
+          mem_req <= 1'b1;
           gc_next_state <= GC_A4;
           gc_state <= GC_WAIT;
         end
@@ -296,6 +385,7 @@ module memory_unit(
               `ADDR_PAD,
               gc_k};
             mem_write<=1;
+            mem_req <= 1'b1;
             gc_k <= gc_x;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_A5;
@@ -313,6 +403,7 @@ module memory_unit(
             gc_a[`hed_start:`hed_end],
             `NIL};
           mem_write<=1;
+          mem_req <= 1'b1;
           gc_state <= GC_WAIT;
           gc_next_state <= GC_A6;
           // prepare for A6
@@ -330,6 +421,7 @@ module memory_unit(
               mem_data_in[`hed_start:`hed_end],
               gc_d[`tel_start:`tel_end]};
             mem_write<=1;
+            mem_req <= 1'b1;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_B0;
             gc_n <= gc_n + 1;
@@ -348,6 +440,7 @@ module memory_unit(
               mem_data_in[`hed_start:`hed_end],
               mem_data_out2[`hed_start:`hed_end]};
             mem_write <= 1;
+            mem_req <= 1'b1;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_B0;
             gc_n <= gc_n + 1;
@@ -361,6 +454,7 @@ module memory_unit(
               `ADDR_PAD,
               gc_n+2'h1};
             mem_write<=1;
+            mem_req <= 1'b1;
             gc_n <= gc_n + 1;
             gc_x <= gc_d[`tel_start:`tel_end];
             
@@ -375,12 +469,15 @@ module memory_unit(
           end
           else begin
             mem_addr1 <= gc_k;
-            gc_state <= GC_B1;
+            mem_req <= 1'b1;
+            gc_state <= GC_WAIT;
+            gc_next_state <= GC_B1;
           end
         end
         
         GC_B1: begin
           mem_addr2 <= mem_data_out1[`hed_start:`hed_end];
+          mem_req <= 1'b1;
           gc_state <= GC_WAIT;
           gc_next_state <= GC_B2;
         end
@@ -389,6 +486,7 @@ module memory_unit(
           mem_addr1 <= mem_data_out1[`hed_start:`hed_end];
           gc_t <= gc_k;
           gc_k <= mem_data_out1[`tel_start:`tel_end];
+          mem_req <= 1'b1;
           gc_state <= GC_WAIT;
           gc_next_state <= GC_B3_READ;
         end
@@ -398,6 +496,7 @@ module memory_unit(
           gc_x <= mem_data_out1[`hed_start:`hed_end];
           mem_addr1 <= mem_data_out1[`hed_start:`hed_end];
           mem_addr2 <= gc_t;//mem_data_out2[`hed_start:`hed_end];
+          mem_req <= 1'b1;
           gc_state <= GC_WAIT;
           gc_next_state <= GC_B3;
         end
@@ -414,6 +513,7 @@ module memory_unit(
             mem_data_in <= mem_data_out1;
 
             mem_write<=1;
+            mem_req <= 1'b1;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_B0;
           end 
@@ -428,6 +528,7 @@ module memory_unit(
               gc_n,
               gc_tmp[`tel_start:`tel_end]};
             mem_write<=1;
+            mem_req <= 1'b1;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_A1;
           end
@@ -437,6 +538,7 @@ module memory_unit(
           debug_sig <= 1;
           read_data1 <= gc_h; // replace with new root
           free_mem <= gc_n;
+          free_addr <= gc_n;
           old_root <= new_root;
           new_root <= old_root;
           //gc_state <= GC_WTF;
@@ -453,21 +555,23 @@ module memory_unit(
             mem_addr1 <= gc_k;
             gc_k <= gc_k +1;
             //mem_write <= 1;
+            mem_req <= 1'b1;
             gc_state <= GC_WAIT;
             gc_next_state <= GC_WTF;
-            $display("0x%0h 0x%8h", gc_k-1, mem_data_out1);
           end else begin 
             read_data1 <= gc_h; // replace with new root
             gc <= 0;
             //gc_state <= GC_INIT;
             state <= STATE_WAIT;
-            $display("0x%0h 0x%8h", gc_k-1, mem_data_out1);
           end
         end
         
         GC_WAIT: begin
-          mem_write<=0;
-          gc_state <= gc_next_state;
+          if (ram_ready) begin
+            gc_state <= gc_next_state;
+          end else begin
+            gc_state <= GC_WAIT;
+          end
             //debug_sig <= 0;
         end
 

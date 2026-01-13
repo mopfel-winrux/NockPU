@@ -8,11 +8,12 @@ verilog/equal_block.v
 verilog/edit_block.v
 verilog/memory_unit.v
 #verilog/NPU_UI.v
-verilog/single_port_ram.v
 verilog/memory_mux.v
 verilog/control_mux.v
 verilog/mem_traversal.v
+verilog/mem_traversal_stackless.v
 verilog/ram.v
+verilog/ram_sdram.v
 
 testbenches/execute_tb.v
 #testbenches/memory_unit_tb.v
